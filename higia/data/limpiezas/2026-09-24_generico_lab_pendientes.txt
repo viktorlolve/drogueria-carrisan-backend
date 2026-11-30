@@ -1,6 +1,0 @@
-=== SIGLAS DE LABORATORIO PENDIENTES DE RESOLVER ===
-generico_otro_lab: 442 filas | analizadas: 441 (1 excluida) | resueltas: 429 | fase_extra: 1 | sin-sigla (soltadas): 11 | pendientes: 0 | generado: 2026-09-24
-
---- COLTAS/SIGLAS A BUSCAR (índice) ---
-
-producto_id	sku	nombre_comercial	nucleo	molecula	forma	laboratorio	categoria	fuente	gates	url_en_ledger	desc_candidata	foto_candidata	CLAVE_SIGLA	LABORATORIO_REAL	NUEVO

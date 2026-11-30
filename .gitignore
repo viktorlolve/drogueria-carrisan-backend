@@ -19,3 +19,24 @@ higia/data/limpiezas/*_cache.json
 
 # superpowers (brainstorm/sdd): artefactos de sesión (mockups, ledgers), no van al repo
 .superpowers/
+
+# Scrapers de una sola vez / diagnóstico. Se conservan en disco, NO van al repo.
+# Los 5 .mjs del root y los 2 de src/migrations se movieron a scraping/.
+scraping/
+scrapeVademecumCima.mjs
+_chk-visible.mjs
+_recruce_lab_*.mjs
+
+# Data cruda/antigua de scrapers y corridas HIGIA. NO se borra: sigue en disco
+# para los scripts que la leen; solo deja de versionarse (compactación del repo).
+data/productos_inhrr.json
+data/productos_inhrr.csv
+data/fotos.json
+data/inventario-cobeca.xlsx
+data/inventario-drovencentro.XLS
+data/farmanselmo_limpio.csv
+data/moleculas_referencias_dump.json
+higia/data/limpiezas/
+
+# Excels de trabajo del dueño: se analizan en local, no se commitean.
+Proveedores/

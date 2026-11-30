@@ -50,7 +50,7 @@ export const PROVEEDORES = {
   },
   'med-importados': {
     id: 'med-importados',
-    nombre: 'MED IMPORTADOS',
+    nombre: 'DROTAFARMA',
     ext: ['.xlsx'],
     formatoNumero: 'puntoDecimal',
     enlazarPor: 'laboratorioNombre',
