@@ -39,4 +39,4 @@ data/moleculas_referencias_dump.json
 higia/data/limpiezas/
 
 # Excels de trabajo del dueño: se analizan en local, no se commitean.
-Proveedores/
+/Proveedores/
