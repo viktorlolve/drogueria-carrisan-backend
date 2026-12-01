@@ -55,6 +55,25 @@ export const PROVEEDORES = {
     formatoNumero: 'puntoDecimal',
     enlazarPor: 'laboratorioNombre',
   },
+  revolab: {
+    id: 'revolab',
+    nombre: 'REVOLAB',
+    ext: ['.xlsx'],
+    formatoNumero: 'puntoDecimal',
+    hoja: 'Lista Precios Clientes',
+    filaCabecera: 5,
+    cols: {
+      descripcion: 2,
+      marcaInformativa: 4,
+      lote: 5,
+      costo: 8,
+    },
+    // La columna "Marca / Lab." es informativa: el laboratorio del catálogo
+    // siempre es REVOLAB. El enlazado es manual por fila_id.
+    laboratorioFijo: 'REVOLAB',
+    enlazarPor: 'manual',
+    crearProductos: false,
+  },
 };
 
 export function esExtValida(proveedorId, filename = '') {

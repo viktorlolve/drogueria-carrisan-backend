@@ -30,6 +30,7 @@ import {
 import { leerBioglass } from '../../../scripts/lib/nuevosProveedores/bioglass.mjs';
 import { leerBcGroup } from '../../../scripts/lib/nuevosProveedores/bcGroup.mjs';
 import { leerMedImportados } from '../../../scripts/lib/nuevosProveedores/medImportados.mjs';
+import { leerFilasRevolab } from './revolabParser.js';
 import { enlazarLaboratorioNombre } from './enlazarNombreGates.mjs';
 
 export const MARGEN = 0.6;       // precio_usd = costo_usd / MARGEN (40% sobre venta)
@@ -135,6 +136,7 @@ function leerFilas(proveedor, buffer) {
   if (proveedor === 'bioglass') return leerFilasBioglass(buffer);
   if (proveedor === 'bc-group') return leerFilasBcGroup(buffer);
   if (proveedor === 'med-importados') return leerFilasMedImportados(buffer);
+  if (proveedor === 'revolab') return leerFilasRevolab(buffer);
   throw new Error(`Proveedor desconocido: ${proveedor}`);
 }
 
