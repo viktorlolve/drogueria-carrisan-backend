@@ -30,7 +30,7 @@ import {
 import { leerBioglass } from '../../../scripts/lib/nuevosProveedores/bioglass.mjs';
 import { leerBcGroup } from '../../../scripts/lib/nuevosProveedores/bcGroup.mjs';
 import { leerMedImportados } from '../../../scripts/lib/nuevosProveedores/medImportados.mjs';
-import { leerFilasRevolab } from './revolabParser.js';
+import { leerFilasRevolab, claveFilaRevolab } from './revolabParser.js';
 import { enlazarLaboratorioNombre } from './enlazarNombreGates.mjs';
 
 export const MARGEN = 0.6;       // precio_usd = costo_usd / MARGEN (40% sobre venta)
@@ -250,6 +250,50 @@ export async function importarProveedor({ buffer, nombre = 'archivo', proveedor 
         // No se aplica como costo válido al MIN, pero se registra
       }
 
+      // REVOLAB: enlazado solo manual vía mapeo persistente (proveedor, clave) -> producto_id.
+      // Nunca pasa por enlazado automático de laboratorio/nombre. 0 productos nuevos,
+      // 0 producto_costos automáticos (solo si ya existe un mapeo manual previo).
+      if (proveedor === 'revolab') {
+        const clave = claveFilaRevolab({ descripcion: desc, pack: f.pack });
+        const { rows: enlaces } = await client.query(
+          'SELECT producto_id FROM public.subidas_enlaces_proveedor WHERE proveedor = $1 AND clave = $2',
+          [proveedor, clave]
+        );
+        if (enlaces.length) {
+          // Ya existe mapeo manual para esta descripción+lote: aplicar costo como matched
+          const productoId = enlaces[0].producto_id;
+          const producto = productos.find((p) => p.id === productoId);
+          const precioFinal = Number((base.costo / MARGEN).toFixed(2));
+          filas.push({
+            ...base,
+            productoId,
+            nombreProducto: producto ? producto.nombre_comercial : '',
+            precioFinal,
+            estado: 'matched',
+            motivo: 'mapeo_manual_previo',
+            clave,
+          });
+          // Solo aplicar costo > 0 al MIN; costo 0 se excluye
+          if (Number(costo) > 0) {
+            const prev = costoPorProducto.get(productoId);
+            if (prev == null || base.costo < prev) costoPorProducto.set(productoId, base.costo);
+          }
+          cuentas.matched++;
+          continue;
+        }
+        // Sin mapeo previo -> fila pendiente de enlazado manual (pack = LOTE <lote>)
+        filas.push({ ...base, estado: 'sin_match', motivo: 'pendiente_enlazado_manual', clave });
+        cuentas.sinMatch++;
+        sinEnlazar.push({
+          descripcion: desc,
+          laboratorio: base.laboratorio || null,
+          costo_usd: base.costo,
+          pack: f.pack || null,
+          clave,
+        });
+        continue;
+      }
+
       let enlazado;
       if (proveedor === 'cobeca') enlazado = enlazarCOBECA(f, productos, idx);
       else if (proveedor === 'drovencentro') enlazado = enlazarDrovencentro(f, idxLab);
@@ -285,6 +329,7 @@ export async function importarProveedor({ buffer, nombre = 'archivo', proveedor 
           laboratorio: base.laboratorio || null,
           costo_usd: base.costo,
           pack: null,
+          clave: proveedor === 'revolab' ? claveFilaRevolab({ descripcion: desc, pack: null }) : null,
         });
       }
     }

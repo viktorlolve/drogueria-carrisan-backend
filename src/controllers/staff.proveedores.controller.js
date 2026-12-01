@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { supabase } from '../config/supabase.js';
 import importarProveedor from '../services/proveedores/importarProveedor.js';
+import { claveFilaRevolab } from '../services/proveedores/revolabParser.js';
 import { alPublicarPrecio } from './alertasDisponibilidad.controller.js';
 import PROVEEDORES from '../config/proveedores.js';
 
@@ -21,7 +22,7 @@ function diasDesde(fecha) {
 
 export async function getResumen(req, res) {
   try {
-    const proveedores = ['cobeca', 'drovencentro', 'med-importados', 'bioglass', 'bc-group'];
+    const proveedores = ['cobeca', 'drovencentro', 'med-importados', 'bioglass', 'bc-group', 'revolab'];
     const resumen = [];
     for (const prov of proveedores) {
       const { data: ultima } = await supabase
@@ -90,15 +91,89 @@ export async function importar(req, res) {
       .select()
       .single();
     if (!errSubida && subida?.id) {
-      // Borrar sin-enlazar previos de este proveedor
-      const { data: prevs } = await supabase.from('subidas_proveedor').select('id').eq('proveedor', proveedor).neq('id', subida.id);
-      if (prevs?.length) {
-        await supabase.from('subidas_sin_enlazar').delete().in('subida_id', prevs.map(p=>p.id));
-      }
-      // Insertar nuevos
-      if (resultado.sinEnlazar?.length) {
-        const rows = resultado.sinEnlazar.map(s => ({ subida_id: subida.id, descripcion: s.descripcion, laboratorio: s.laboratorio, costo_usd: s.costo_usd, pack: s.pack }));
-        await supabase.from('subidas_sin_enlazar').insert(rows);
+      if (proveedor === 'revolab') {
+        // REVOLAB: no borrado masivo de pendientes. Dedupe por (proveedor, clave):
+        // conservar pendientes previos, actualizar los que ya existían (costo/desc)
+        // e insertar solo los nuevos. Las filas que ahora están mapeadas (enlazadas
+        // manualmente entre subidas) se retiran de pendientes.
+        const { data: subidasRevolab } = await supabase
+          .from('subidas_proveedor')
+          .select('id')
+          .eq('proveedor', 'revolab');
+        const subidaIds = (subidasRevolab || []).map(s => s.id);
+
+        const clavesExistentes = new Set();
+        if (subidaIds.length) {
+          const { data: filasExistentes } = await supabase
+            .from('subidas_sin_enlazar')
+            .select('clave')
+            .in('subida_id', subidaIds)
+            .not('clave', 'is', null);
+          if (filasExistentes) filasExistentes.forEach((f) => clavesExistentes.add(f.clave));
+        }
+
+        // Retirar pendientes que ya tienen mapeo manual (enlazadas entre subidas)
+        const clavesMapeadas = new Set();
+        for (const fila of resultado.filas || []) {
+          if (fila.estado === 'matched' && fila.clave) clavesMapeadas.add(fila.clave);
+        }
+        if (clavesMapeadas.size && subidaIds.length) {
+          await supabase
+            .from('subidas_sin_enlazar')
+            .delete()
+            .in('subida_id', subidaIds)
+            .in('clave', [...clavesMapeadas]);
+        }
+
+        const rowsInsert = [];
+        const rowsUpdate = [];
+        for (const s of resultado.sinEnlazar || []) {
+          if (!s.clave) continue;
+          if (clavesExistentes.has(s.clave)) rowsUpdate.push(s);
+          else rowsInsert.push(s);
+        }
+        if (rowsInsert.length) {
+          const rows = rowsInsert.map((s) => ({
+            subida_id: subida.id,
+            descripcion: s.descripcion,
+            laboratorio: s.laboratorio,
+            costo_usd: s.costo_usd,
+            pack: s.pack,
+            clave: s.clave,
+          }));
+          await supabase.from('subidas_sin_enlazar').insert(rows);
+        }
+        for (const s of rowsUpdate) {
+          const { data: fila } = await supabase
+            .from('subidas_sin_enlazar')
+            .select('id')
+            .eq('clave', s.clave)
+            .in('subida_id', subidaIds)
+            .maybeSingle();
+          if (fila) {
+            await supabase
+              .from('subidas_sin_enlazar')
+              .update({ descripcion: s.descripcion, laboratorio: s.laboratorio, costo_usd: s.costo_usd, pack: s.pack })
+              .eq('id', fila.id);
+          }
+        }
+      } else {
+        // Borrar sin-enlazar previos de este proveedor (otros proveedores: reemplazo total)
+        const { data: prevs } = await supabase.from('subidas_proveedor').select('id').eq('proveedor', proveedor).neq('id', subida.id);
+        if (prevs?.length) {
+          await supabase.from('subidas_sin_enlazar').delete().in('subida_id', prevs.map((p) => p.id));
+        }
+        // Insertar nuevos
+        if (resultado.sinEnlazar?.length) {
+          const rows = resultado.sinEnlazar.map((s) => ({
+            subida_id: subida.id,
+            descripcion: s.descripcion,
+            laboratorio: s.laboratorio,
+            costo_usd: s.costo_usd,
+            pack: s.pack,
+          }));
+          await supabase.from('subidas_sin_enlazar').insert(rows);
+        }
       }
     }
     // Publicar productos que pasaron de sin precio a con precio
@@ -335,7 +410,28 @@ export async function enlazarProducto(req, res) {
     // 2. Recalcular costo_usd (MIN > 0) + precio_usd = costo/0.6 + disponible
     await recalcularCostoProducto(pid);
 
-    // 3. Marcar como enlazado: borrar SOLO la fila elegida de subidas_sin_enlazar.
+    // 3. REVOLAB: persistir mapeo (proveedor, clave) -> producto_id antes de borrar
+    //    la fila pendiente, para que re-uploads futuros recuperen el producto_id
+    //    sin pasar por enlazado automático. La clave se deriva de descripcion+pack.
+    let claveRevolab = null;
+    if (proveedor === 'revolab' && fila_id) {
+      const { data: fila } = await supabase
+        .from('subidas_sin_enlazar')
+        .select('descripcion, pack')
+        .eq('id', fila_id)
+        .maybeSingle();
+      if (fila) {
+        claveRevolab = claveFilaRevolab({ descripcion: fila.descripcion || '', pack: fila.pack || null });
+        await supabase.from('subidas_enlaces_proveedor').upsert({
+          proveedor: 'revolab',
+          clave: claveRevolab,
+          producto_id: pid,
+          enlazado_por_staff_id: req.staff?.id || null,
+        }, { onConflict: 'proveedor,clave' });
+      }
+    }
+
+    // 4. Marcar como enlazado: borrar SOLO la fila elegida de subidas_sin_enlazar.
     // Ojo: borrar por subida_id sacaba todas las pendientes de esa subida de una vez.
     if (fila_id) {
       const { error: errorFila } = await supabase
@@ -345,7 +441,7 @@ export async function enlazarProducto(req, res) {
       if (errorFila) throw errorFila;
     }
 
-    res.json({ ok: true, proveedor, producto_id: pid, costo_usd: costo });
+    res.json({ ok: true, proveedor, producto_id: pid, costo_usd: costo, clave: claveRevolab || undefined });
   } catch (e) {
     console.error('enlazarProducto', e);
     res.status(500).json({ mensaje: 'Error al enlazar producto' });
