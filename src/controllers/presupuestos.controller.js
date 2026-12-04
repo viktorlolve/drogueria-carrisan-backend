@@ -4,35 +4,91 @@ import { aplicarDescuentoAProducto } from './descuentos.controller.js';
 const HORAS_VIGENCIA = 24;
 
 // ---------------------------------------------------------------
-// Helper: dado un arreglo [{ producto_id, cantidad }], resuelve
-// precio final (con descuento vigente aplicado) y disponibilidad
-// actual de cada producto. Ignora silenciosamente productos que
-// ya no existen (quedan fuera del nuevo presupuesto).
+// Helper: dado un arreglo de items solicitados, resuelve precio
+// final (con descuento vigente aplicado) y disponibilidad actual.
+// - Catálogo: { producto_id, cantidad } -> recalcula precio actual.
+// - Manual:   { producto_id:null, nombre_manual, precio_usd, cantidad }
+//             -> preserva precio congelado (no se recalcula).
+// Ignora silenciosamente productos de catálogo que ya no existen.
 // ---------------------------------------------------------------
 async function resolverItems(itemsSolicitados) {
-  const ids = itemsSolicitados.map((i) => i.producto_id);
+  const catalogo = [];
+  const manuales = [];
 
-  const { data: productos, error } = await supabase
-    .from('productos')
-    .select('id, nombre_comercial, foto_url, precio_usd, disponible')
-    .in('id', ids);
+  for (const raw of itemsSolicitados || []) {
+    const cantidad = Number(raw?.cantidad);
+    if (!Number.isFinite(cantidad) || cantidad <= 0) {
+      throw new Error('Cantidad inválida en una de las líneas del presupuesto.');
+    }
 
-  if (error) throw error;
+    const productoId = raw?.producto_id == null || raw?.producto_id === '' ? null : Number(raw.producto_id);
+    const nombreManual = String(raw?.nombre_manual ?? '').trim();
+
+    if (productoId != null && Number.isFinite(productoId) && productoId > 0) {
+      catalogo.push({ producto_id: productoId, cantidad });
+      continue;
+    }
+
+    if (nombreManual) {
+      const precioManual = Number(raw?.precio_usd ?? raw?.precio_unitario ?? raw?.precio_unitario_snapshot);
+      if (!Number.isFinite(precioManual) || precioManual <= 0) {
+        throw new Error(`El precio manual de "${nombreManual}" debe ser mayor a 0.`);
+      }
+      manuales.push({
+        producto_id: null,
+        nombre_manual: nombreManual,
+        cantidad,
+        precio_usd: precioManual,
+      });
+      continue;
+    }
+
+    throw new Error('Cada línea debe tener un producto de catálogo o un nombre manual.');
+  }
+
+  const ids = [...new Set(catalogo.map((i) => i.producto_id))];
+  let productos = [];
+
+  if (ids.length > 0) {
+    const { data, error } = await supabase
+      .from('productos')
+      .select('id, nombre_comercial, foto_url, precio_usd, disponible')
+      .in('id', ids);
+
+    if (error) throw error;
+    productos = data || [];
+  }
 
   const mapaProductos = new Map(productos.map((p) => [p.id, p]));
   const itemsResueltos = [];
 
-  for (const solicitado of itemsSolicitados) {
-    const producto = mapaProductos.get(solicitado.producto_id);
-    if (!producto) continue; // producto eliminado: se excluye del presupuesto
+  for (const solicitado of catalogo) {
+    const prod = mapaProductos.get(solicitado.producto_id);
+    if (!prod) continue;
 
-    const cantidad = Number(solicitado.cantidad) || 1;
-    const productoConDescuento = await aplicarDescuentoAProducto(producto);
-
+    const productoConDescuento = await aplicarDescuentoAProducto(prod);
     itemsResueltos.push({
-      producto_id: producto.id,
-      cantidad,
-      precio_unitario_snapshot: productoConDescuento.precio_usd ?? 0,
+      producto_id: prod.id,
+      nombre_manual: null,
+      nombre_comercial: prod.nombre_comercial,
+      foto_url: prod.foto_url,
+      cantidad: solicitado.cantidad,
+      precio_usd: productoConDescuento.precio_usd,
+      disponible: prod.disponible,
+      es_manual: false,
+    });
+  }
+
+  for (const manual of manuales) {
+    itemsResueltos.push({
+      producto_id: null,
+      nombre_manual: manual.nombre_manual,
+      nombre_comercial: manual.nombre_manual,
+      foto_url: null,
+      cantidad: manual.cantidad,
+      precio_usd: manual.precio_usd,
+      disponible: true,
+      es_manual: true,
     });
   }
 
@@ -40,303 +96,446 @@ async function resolverItems(itemsSolicitados) {
 }
 
 // ---------------------------------------------------------------
-// Business logic: construir un presupuesto (reusable por routes y staff).
+// Construye y persiste un presupuesto para un usuario.
+// items: [{ producto_id, cantidad }]
 // ---------------------------------------------------------------
-export async function construirPresupuesto(usuario_id, datos, opciones = {}) {
-  const { items } = datos;
-  const { creado_por_staff_id = null } = opciones;
+export async function construirPresupuesto(itemsSolicitados, usuarioId, creadoPorStaffId = null) {
+  const items = await resolverItems(itemsSolicitados);
 
-  if (!Array.isArray(items) || items.length === 0) {
-    const err = new Error('Debes incluir al menos un producto');
+  if (items.length === 0) {
+    const err = new Error('No hay productos válidos para crear el presupuesto.');
     err.status = 400;
     throw err;
   }
 
-  const itemsResueltos = await resolverItems(items);
+  const total = items.reduce((sum, i) => sum + Number(i.precio_usd) * i.cantidad, 0);
 
-  if (itemsResueltos.length === 0) {
-    const err = new Error('Ninguno de los productos indicados existe');
-    err.status = 400;
-    throw err;
+  const fechaCreacion = new Date();
+  const fechaExpiracion = new Date(fechaCreacion.getTime() + HORAS_VIGENCIA * 60 * 60 * 1000);
+
+  const payload = {
+    usuario_id: usuarioId,
+    estado: 'vigente',
+    fecha_creacion: fechaCreacion.toISOString(),
+    fecha_expiracion: fechaExpiracion.toISOString(),
+    total_usd: total,
+  };
+
+  if (creadoPorStaffId) {
+    payload.creado_por_staff_id = creadoPorStaffId;
   }
 
-  const total = itemsResueltos.reduce(
-    (acc, i) => acc + i.precio_unitario_snapshot * i.cantidad,
-    0
-  );
-
-  const ahora = new Date();
-  const expiracion = new Date(ahora.getTime() + HORAS_VIGENCIA * 60 * 60 * 1000);
-
-  const { data: presupuesto, error: errorPresupuesto } = await supabase
+  const { data: presupuesto, error: errPresupuesto } = await supabase
     .from('presupuestos')
-    .insert({
-      usuario_id,
-      estado: 'vigente',
-      fecha_creacion: ahora.toISOString(),
-      fecha_expiracion: expiracion.toISOString(),
-      total_usd: Number(total.toFixed(2)),
-      ...(creado_por_staff_id ? { creado_por_staff_id } : {}),
-    })
+    .insert([payload])
     .select()
     .single();
 
-  if (errorPresupuesto) throw errorPresupuesto;
+  if (errPresupuesto) throw errPresupuesto;
 
-  const filasItems = itemsResueltos.map((i) => ({
+  const filasItems = items.map((i) => ({
     presupuesto_id: presupuesto.id,
     producto_id: i.producto_id,
+    nombre_manual: i.nombre_manual ?? null,
     cantidad: i.cantidad,
-    precio_unitario_snapshot: i.precio_unitario_snapshot,
+    precio_unitario_snapshot: i.precio_usd,
   }));
 
-  const { error: errorItems } = await supabase.from('presupuesto_items').insert(filasItems);
-  if (errorItems) throw errorItems;
-
-  return presupuesto;
-}
-
-// ---------------------------------------------------------------
-// POST /presupuestos
-// Body: { items: [{ producto_id, cantidad }] }
-// ---------------------------------------------------------------
-export async function crearPresupuesto(req, res) {
-  const { items } = req.body;
-  const usuario_id = req.user.id;
-
-  try {
-    const presupuesto = await construirPresupuesto(usuario_id, { items });
-    res.status(201).json(presupuesto);
-  } catch (err) {
-    if (err.status) return res.status(err.status).json({ error: err.message });
-    console.error('Error al crear presupuesto:', err);
-    res.status(500).json({ error: 'Error del servidor' });
-  }
-}
-
-// ---------------------------------------------------------------
-// Business logic: resolver detalle de un presupuesto (reusable).
-// Devuelve el objeto completo con items, vencido y cambio_precio,
-// o null si no existe.
-// ---------------------------------------------------------------
-export async function resolverDetallePresupuesto(id) {
-  const { data: presupuesto, error: errorPresupuesto } = await supabase
-    .from('presupuestos')
-    .select('*')
-    .eq('id', id)
-    .single();
-
-  if (errorPresupuesto || !presupuesto) return null;
-
-  const { data: items, error: errorItems } = await supabase
+  const { data: itemsInsertados, error: errItems } = await supabase
     .from('presupuesto_items')
-    .select('id, producto_id, cantidad, precio_unitario_snapshot, productos(id, nombre_comercial, foto_url, disponible)')
-    .eq('presupuesto_id', id);
+    .insert(filasItems)
+    .select();
 
-  if (errorItems) throw errorItems;
-
-  let preciosAnteriores = new Map();
-  if (presupuesto.presupuesto_anterior_id) {
-    const { data: itemsAnteriores } = await supabase
-      .from('presupuesto_items')
-      .select('producto_id, precio_unitario_snapshot')
-      .eq('presupuesto_id', presupuesto.presupuesto_anterior_id);
-
-    preciosAnteriores = new Map(
-      (itemsAnteriores || []).map((i) => [i.producto_id, i.precio_unitario_snapshot])
-    );
-  }
-
-  const ahora = new Date();
-  const vencido = new Date(presupuesto.fecha_expiracion) <= ahora;
-
-  const itemsConEstado = items.map((item) => {
-    const disponible = item.productos ? item.productos.disponible : false;
-    const precioAnterior = preciosAnteriores.get(item.producto_id);
-
-    let cambio_precio = null;
-    if (precioAnterior !== undefined) {
-      if (item.precio_unitario_snapshot > precioAnterior) cambio_precio = 'subio';
-      else if (item.precio_unitario_snapshot < precioAnterior) cambio_precio = 'bajo';
-      else cambio_precio = 'igual';
-    }
-
-    return {
-      id: item.id,
-      producto_id: item.producto_id,
-      nombre_comercial: item.productos?.nombre_comercial ?? 'Producto no disponible',
-      foto_url: item.productos?.foto_url ?? null,
-      cantidad: item.cantidad,
-      precio_unitario: item.precio_unitario_snapshot,
-      subtotal: Number((item.precio_unitario_snapshot * item.cantidad).toFixed(2)),
-      disponible,
-      cambio_precio,
-    };
-  });
+  if (errItems) throw errItems;
 
   return {
-    ...presupuesto,
-    vencido,
-    items: itemsConEstado,
+    presupuesto,
+    items: itemsInsertados.map((row) => {
+      const origen = items.find((i) =>
+        i.es_manual
+          ? (i.nombre_manual === row.nombre_manual && Number(i.precio_usd) === Number(row.precio_unitario_snapshot) && i.cantidad === row.cantidad)
+          : i.producto_id === row.producto_id
+      );
+      return {
+        ...row,
+        nombre_comercial: origen?.nombre_comercial || row.nombre_manual || null,
+        foto_url: origen?.foto_url || null,
+        disponible: origen?.disponible ?? (row.producto_id == null),
+        es_manual: row.producto_id == null,
+      };
+    }),
   };
 }
 
 // ---------------------------------------------------------------
-// GET /presupuestos/mios
-// Historial de presupuestos del usuario (listado recurrente).
-// Incluye `cantidad_items` (lineas del presupuesto) y `unidades`
-// (suma de cantidades) para que el listado pueda mostrarlos sin
-// pedir el detalle de cada uno. OJO: el `estado` de la tabla se
-// queda siempre en 'vigente' (nadie lo actualiza al expirar), asi
-// que el vencimiento se deriva de `fecha_expiracion` en el cliente.
+// Marca como vencidos los que superaron las 24h (lazy, sin cron)
 // ---------------------------------------------------------------
-export async function getMisPresupuestos(req, res) {
+async function marcarVencidosSiCorresponde(usuarioId) {
+  const ahora = new Date().toISOString();
+  await supabase
+    .from('presupuestos')
+    .update({ estado: 'vencido' })
+    .eq('usuario_id', usuarioId)
+    .eq('estado', 'vigente')
+    .lt('fecha_expiracion', ahora);
+}
+
+export async function listarPresupuestosUsuario(usuarioId) {
+  await marcarVencidosSiCorresponde(usuarioId);
+
+  const { data, error } = await supabase
+    .from('presupuestos')
+    .select('id, numero, estado, fecha_creacion, fecha_expiracion, total_usd, presupuesto_anterior_id, orden_generada_id')
+    .eq('usuario_id', usuarioId)
+    .order('fecha_creacion', { ascending: false });
+
+  if (error) throw error;
+  return data;
+}
+
+export async function resolverDetallePresupuesto(presupuestoId) {
+  const { data: presupuesto, error: errPresupuesto } = await supabase
+    .from('presupuestos')
+    .select('id, numero, usuario_id, estado, fecha_creacion, fecha_expiracion, total_usd, presupuesto_anterior_id, orden_generada_id')
+    .eq('id', presupuestoId)
+    .single();
+
+  if (errPresupuesto) throw errPresupuesto;
+
+  // Marcar vencido si ya pasó la ventana de 24h.
+  if (presupuesto.estado === 'vigente' && new Date(presupuesto.fecha_expiracion) < new Date()) {
+    await supabase.from('presupuestos').update({ estado: 'vencido' }).eq('id', presupuestoId);
+    presupuesto.estado = 'vencido';
+  }
+
+  const { data: items, error: errItems } = await supabase
+    .from('presupuesto_items')
+    .select('id, producto_id, nombre_manual, cantidad, precio_unitario_snapshot, productos(id, nombre_comercial, foto_url, precio_usd, disponible)')
+    .eq('presupuesto_id', presupuestoId);
+
+  if (errItems) throw errItems;
+
+  // Mapa de precios del presupuesto anterior (para comparar cambios)
+  const preciosAnteriores = new Map();
+  if (presupuesto.presupuesto_anterior_id) {
+    const { data: itemsAnteriores } = await supabase
+      .from('presupuesto_items')
+      .select('producto_id, nombre_manual, precio_unitario_snapshot')
+      .eq('presupuesto_id', presupuesto.presupuesto_anterior_id);
+
+    for (const anterior of itemsAnteriores || []) {
+      const clave = anterior.producto_id != null
+        ? `p:${anterior.producto_id}`
+        : `m:${String(anterior.nombre_manual || '').trim().toLowerCase()}`;
+      if (!preciosAnteriores.has(clave)) {
+        preciosAnteriores.set(clave, Number(anterior.precio_unitario_snapshot));
+      }
+    }
+  }
+
+  const itemsEnriquecidos = [];
+  for (const item of items) {
+    const esManual = item.producto_id == null;
+    const productoBase = item.productos || {
+      nombre_comercial: item.nombre_manual || 'Ítem manual',
+      foto_url: null,
+      precio_usd: item.precio_unitario_snapshot,
+      disponible: true,
+    };
+
+    const productoActual = esManual
+      ? {
+          ...productoBase,
+          precio_usd: Number(item.precio_unitario_snapshot),
+          precio_original: Number(item.precio_unitario_snapshot),
+          descuento: null,
+        }
+      : await aplicarDescuentoAProducto(productoBase);
+
+    const claveAnterior = esManual
+      ? `m:${String(item.nombre_manual || '').trim().toLowerCase()}`
+      : `p:${item.producto_id}`;
+    const precioAnterior = preciosAnteriores.has(claveAnterior) ? preciosAnteriores.get(claveAnterior) : null;
+    const precioActual = esManual ? Number(item.precio_unitario_snapshot) : productoActual.precio_usd;
+    const diferencia = precioAnterior !== null ? precioActual - precioAnterior : null;
+
+    itemsEnriquecidos.push({
+      id: item.id,
+      producto_id: item.producto_id,
+      nombre_manual: item.nombre_manual || null,
+      nombre: esManual ? (item.nombre_manual || 'Ítem manual') : (item.productos?.nombre_comercial || 'Producto no disponible'),
+      foto_url: esManual ? null : (item.productos?.foto_url || null),
+      cantidad: item.cantidad,
+      precio_unitario: Number(item.precio_unitario_snapshot),
+      precio_actual: precioActual,
+      precio_actual_original: productoActual.precio_original ?? precioActual,
+      descuento: productoActual.descuento || null,
+      disponible: esManual ? true : (item.productos ? item.productos.disponible : false),
+      es_manual: esManual,
+      subtotal: Number(item.precio_unitario_snapshot) * item.cantidad,
+      subtotal_actual: precioActual * item.cantidad,
+      precio_anterior: precioAnterior,
+      diferencia,
+    });
+  }
+
+  return { presupuesto, items: itemsEnriquecidos };
+}
+
+// ---------------------------------------------------------------
+// GET /presupuestos  (usuario autenticado)
+// ---------------------------------------------------------------
+export async function getPresupuestos(req, res) {
   try {
-    const { data, error } = await supabase
-      .from('presupuestos')
-      .select('id, numero, estado, fecha_creacion, fecha_expiracion, total_usd, presupuesto_items(cantidad)')
-      .eq('usuario_id', req.user.id)
-      .order('fecha_creacion', { ascending: false });
-
-    if (error) throw error;
-
-    const lista = (data || []).map((p) => ({
-      id: p.id,
-      numero: p.numero,
-      estado: p.estado,
-      fecha_creacion: p.fecha_creacion,
-      fecha_expiracion: p.fecha_expiracion,
-      total_usd: p.total_usd,
-      cantidad_items: p.presupuesto_items?.length ?? 0,
-      unidades: (p.presupuesto_items || []).reduce((acc, i) => acc + (i.cantidad || 0), 0),
-    }));
-
-    res.json(lista);
-  } catch (err) {
-    console.error('Error al obtener presupuestos:', err);
-    res.status(500).json({ error: 'Error del servidor' });
+    const data = await listarPresupuestosUsuario(req.user.id);
+    res.json(data);
+  } catch (error) {
+    console.error('Error en getPresupuestos:', error);
+    res.status(500).json({ message: 'Error obteniendo presupuestos' });
   }
 }
 
 // ---------------------------------------------------------------
-// GET /presupuestos/:id
-// Detalle con items, disponibilidad en vivo y comparación de
-// precio contra el presupuesto anterior (si existe uno vinculado).
+// GET /presupuestos/:id  (usuario autenticado, solo los suyos)
 // ---------------------------------------------------------------
-export async function getPresupuestoById(req, res) {
+export async function getPresupuestoDetalle(req, res) {
   const { id } = req.params;
 
   try {
-    const detalle = await resolverDetallePresupuesto(id);
+    const { presupuesto, items } = await resolverDetallePresupuesto(id);
 
-    if (!detalle) {
-      return res.status(404).json({ error: 'Presupuesto no encontrado' });
+    if (presupuesto.usuario_id !== req.user.id) {
+      return res.status(403).json({ message: 'No tienes permiso para ver este presupuesto.' });
     }
 
-    // Para el route handler del cliente, verificar que sea suyo
-    if (detalle.usuario_id !== req.user.id) {
-      return res.status(404).json({ error: 'Presupuesto no encontrado' });
-    }
-
-    res.json(detalle);
-  } catch (err) {
-    console.error('Error al obtener presupuesto:', err);
-    res.status(500).json({ error: 'Error del servidor' });
+    return res.json({ ...presupuesto, items });
+  } catch (error) {
+    console.error('Error en getPresupuestoDetalle:', error);
+    return res.status(500).json({ message: 'Error obteniendo el presupuesto' });
   }
 }
 
 // ---------------------------------------------------------------
-// Business logic: recotizar un presupuesto (reusable por routes y staff).
+// POST /presupuestos  (usuario autenticado)
+// Body: { items: [{ producto_id, cantidad }] }
 // ---------------------------------------------------------------
-export async function recotizarPresupuestoPorId(id, usuario_id, opciones = {}) {
-  const { creado_por_staff_id = null } = opciones;
+export async function createPresupuesto(req, res) {
+  const { items } = req.body;
 
-  const { data: itemsAnteriores, error: errorItems } = await supabase
+  if (!items || !Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ message: 'Debes enviar al menos un producto.' });
+  }
+
+  try {
+    const resultado = await construirPresupuesto(items, req.user.id);
+    return res.status(201).json(resultado);
+  } catch (error) {
+    console.error('Error en createPresupuesto:', error);
+    return res.status(error.status || 500).json({ message: error.message || 'Error creando el presupuesto' });
+  }
+}
+
+// ---------------------------------------------------------------
+// POST /presupuestos/:id/recotizar  (usuario autenticado, solo los suyos)
+// Toma los items del presupuesto original y genera uno nuevo con precios actuales.
+// ---------------------------------------------------------------
+export async function recotizarPresupuestoPorId(presupuestoId, usuarioIdOrStaffId = null, opciones = {}) {
+  const creadoPorStaffId =
+    opciones?.creado_por_staff_id ??
+    (usuarioIdOrStaffId && typeof usuarioIdOrStaffId === 'object'
+      ? (usuarioIdOrStaffId.creado_por_staff_id ?? null)
+      : null);
+
+  const { data: original, error: errOriginal } = await supabase
+    .from('presupuestos')
+    .select('id, usuario_id, estado')
+    .eq('id', presupuestoId)
+    .single();
+
+  if (errOriginal) throw errOriginal;
+
+  const { data: itemsOriginales, error: errItems } = await supabase
     .from('presupuesto_items')
-    .select('producto_id, cantidad')
-    .eq('presupuesto_id', id);
+    .select('producto_id, nombre_manual, cantidad, precio_unitario_snapshot')
+    .eq('presupuesto_id', presupuestoId);
 
-  if (errorItems) throw errorItems;
+  if (errItems) throw errItems;
 
-  if (!itemsAnteriores || itemsAnteriores.length === 0) {
-    const err = new Error('El presupuesto no tiene productos para recotizar');
+  if (!itemsOriginales || itemsOriginales.length === 0) {
+    const err = new Error('El presupuesto original no tiene productos.');
     err.status = 400;
     throw err;
   }
 
-  const itemsResueltos = await resolverItems(itemsAnteriores);
-
-  if (itemsResueltos.length === 0) {
-    const err = new Error('Ninguno de los productos de este presupuesto existe ya');
-    err.status = 400;
-    throw err;
-  }
-
-  const total = itemsResueltos.reduce(
-    (acc, i) => acc + i.precio_unitario_snapshot * i.cantidad,
-    0
+  const itemsResueltos = await resolverItems(
+    itemsOriginales.map((i) => (
+      i.producto_id == null
+        ? {
+            producto_id: null,
+            nombre_manual: i.nombre_manual,
+            cantidad: i.cantidad,
+            precio_usd: Number(i.precio_unitario_snapshot),
+          }
+        : { producto_id: i.producto_id, cantidad: i.cantidad }
+    ))
   );
 
-  const ahora = new Date();
-  const expiracion = new Date(ahora.getTime() + HORAS_VIGENCIA * 60 * 60 * 1000);
+  if (itemsResueltos.length === 0) {
+    const err = new Error('Ninguno de los productos del presupuesto original sigue disponible.');
+    err.status = 400;
+    throw err;
+  }
 
-  const { data: nuevo, error: errorNuevo } = await supabase
+  const total = itemsResueltos.reduce((sum, i) => sum + Number(i.precio_usd) * i.cantidad, 0);
+  const fechaCreacion = new Date();
+  const fechaExpiracion = new Date(fechaCreacion.getTime() + HORAS_VIGENCIA * 60 * 60 * 1000);
+
+  const payload = {
+    usuario_id: original.usuario_id,
+    estado: 'vigente',
+    fecha_creacion: fechaCreacion.toISOString(),
+    fecha_expiracion: fechaExpiracion.toISOString(),
+    total_usd: total,
+    presupuesto_anterior_id: original.id,
+  };
+
+  if (creadoPorStaffId) {
+    payload.creado_por_staff_id = creadoPorStaffId;
+  }
+
+  const { data: nuevo, error: errNuevo } = await supabase
     .from('presupuestos')
-    .insert({
-      usuario_id,
-      estado: 'vigente',
-      fecha_creacion: ahora.toISOString(),
-      fecha_expiracion: expiracion.toISOString(),
-      total_usd: Number(total.toFixed(2)),
-      presupuesto_anterior_id: id,
-      ...(creado_por_staff_id ? { creado_por_staff_id } : {}),
-    })
+    .insert([payload])
     .select()
     .single();
 
-  if (errorNuevo) throw errorNuevo;
+  if (errNuevo) throw errNuevo;
 
-  const filasItems = itemsResueltos.map((i) => ({
+  const filas = itemsResueltos.map((i) => ({
     presupuesto_id: nuevo.id,
     producto_id: i.producto_id,
+    nombre_manual: i.nombre_manual ?? null,
     cantidad: i.cantidad,
-    precio_unitario_snapshot: i.precio_unitario_snapshot,
+    precio_unitario_snapshot: i.precio_usd,
   }));
 
-  const { error: errorInsertItems } = await supabase.from('presupuesto_items').insert(filasItems);
-  if (errorInsertItems) throw errorInsertItems;
+  const { error: errInsert } = await supabase.from('presupuesto_items').insert(filas);
+  if (errInsert) throw errInsert;
 
   return nuevo;
 }
 
-// ---------------------------------------------------------------
-// POST /presupuestos/:id/recotizar
-// Toma producto_id + cantidad del presupuesto (vencido o no) y
-// crea uno nuevo con precios/disponibilidad actuales, 24h nuevas,
-// enlazado al anterior para poder comparar precios.
-// ---------------------------------------------------------------
 export async function recotizarPresupuesto(req, res) {
   const { id } = req.params;
-  const usuario_id = req.user.id;
 
   try {
-    const { data: anterior, error: errorAnterior } = await supabase
+    const { data: original, error: errOriginal } = await supabase
       .from('presupuestos')
-      .select('id')
+      .select('id, usuario_id')
       .eq('id', id)
-      .eq('usuario_id', usuario_id)
       .single();
 
-    if (errorAnterior || !anterior) {
-      return res.status(404).json({ error: 'Presupuesto no encontrado' });
+    if (errOriginal || !original) {
+      return res.status(404).json({ message: 'Presupuesto no encontrado.' });
     }
 
-    const nuevo = await recotizarPresupuestoPorId(id, usuario_id);
+    if (original.usuario_id !== req.user.id) {
+      return res.status(403).json({ message: 'No tienes permiso para recotizar este presupuesto.' });
+    }
 
-    res.status(201).json(nuevo);
-  } catch (err) {
-    if (err.status) return res.status(err.status).json({ error: err.message });
-    console.error('Error al recotizar presupuesto:', err);
-    res.status(500).json({ error: 'Error del servidor' });
+    const nuevo = await recotizarPresupuestoPorId(id);
+    return res.status(201).json(nuevo);
+  } catch (error) {
+    console.error('Error en recotizarPresupuesto:', error);
+    return res.status(error.status || 500).json({ message: error.message || 'Error recotizando el presupuesto' });
   }
+}
+
+export async function actualizarItemsPresupuestoPorId(presupuestoId, itemsSolicitados) {
+  const { data: presupuesto, error: errPresupuesto } = await supabase
+    .from('presupuestos')
+    .select('id, usuario_id, estado, fecha_expiracion, orden_generada_id')
+    .eq('id', presupuestoId)
+    .single();
+
+  if (errPresupuesto || !presupuesto) {
+    const err = new Error('Presupuesto no encontrado.');
+    err.status = 404;
+    throw err;
+  }
+
+  if (presupuesto.orden_generada_id || presupuesto.estado === 'convertido') {
+    const err = new Error('No se puede editar un presupuesto ya convertido en pedido.');
+    err.status = 409;
+    throw err;
+  }
+
+  if (presupuesto.estado === 'vencido' || new Date(presupuesto.fecha_expiracion) < new Date()) {
+    const err = new Error('El presupuesto está vencido. Duplica o recotiza para generar una nueva versión.');
+    err.status = 409;
+    throw err;
+  }
+
+  const items = await resolverItems(itemsSolicitados);
+  if (items.length === 0) {
+    const err = new Error('No hay líneas válidas para actualizar el presupuesto.');
+    err.status = 400;
+    throw err;
+  }
+
+  const total = items.reduce((sum, i) => sum + Number(i.precio_usd) * i.cantidad, 0);
+
+  const { error: errDelete } = await supabase
+    .from('presupuesto_items')
+    .delete()
+    .eq('presupuesto_id', presupuestoId);
+
+  if (errDelete) throw errDelete;
+
+  const filas = items.map((i) => ({
+    presupuesto_id: presupuestoId,
+    producto_id: i.producto_id,
+    nombre_manual: i.nombre_manual ?? null,
+    cantidad: i.cantidad,
+    precio_unitario_snapshot: i.precio_usd,
+  }));
+
+  const { error: errInsert } = await supabase.from('presupuesto_items').insert(filas);
+  if (errInsert) throw errInsert;
+
+  const { data: actualizado, error: errUpdate } = await supabase
+    .from('presupuestos')
+    .update({ total_usd: total })
+    .eq('id', presupuestoId)
+    .select('id, numero, usuario_id, estado, fecha_creacion, fecha_expiracion, total_usd, presupuesto_anterior_id, orden_generada_id')
+    .single();
+
+  if (errUpdate) throw errUpdate;
+
+  return actualizado;
+}
+
+export async function eliminarPresupuestoPorId(presupuestoId) {
+  const { data: presupuesto, error: errPresupuesto } = await supabase
+    .from('presupuestos')
+    .select('id, estado, orden_generada_id')
+    .eq('id', presupuestoId)
+    .single();
+
+  if (errPresupuesto || !presupuesto) {
+    const err = new Error('Presupuesto no encontrado.');
+    err.status = 404;
+    throw err;
+  }
+
+  if (presupuesto.orden_generada_id || presupuesto.estado === 'convertido') {
+    const err = new Error('No se puede eliminar un presupuesto que ya generó un pedido.');
+    err.status = 409;
+    throw err;
+  }
+
+  const { error } = await supabase.from('presupuestos').delete().eq('id', presupuestoId);
+  if (error) throw error;
+
+  return { ok: true };
 }

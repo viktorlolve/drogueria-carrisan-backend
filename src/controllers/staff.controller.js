@@ -7,6 +7,8 @@ import {
   construirPresupuesto,
   resolverDetallePresupuesto,
   recotizarPresupuestoPorId,
+  actualizarItemsPresupuestoPorId,
+  eliminarPresupuestoPorId,
 } from './presupuestos.controller.js';
 import { emitirNotificacionStaff } from '../services/notificacionesStaff.service.js';
 
@@ -416,7 +418,7 @@ export async function getPresupuestosDeCliente(req, res) {
 // nombre/email del cliente unido en batch a users. Al no confiar en que
 // exista FK embebible de presupuestos->users, el join se hace en 2 queries.
 export async function listarPresupuestos(req, res) {
-  const { estado, usuario_id } = req.query;
+  const { estado, usuario_id, buscar } = req.query;
   const pagina = Math.max(1, parseInt(req.query.pagina, 10) || 1);
   const porPagina = Math.min(Math.max(parseInt(req.query.por_pagina, 10) || 20, 1), 50);
   const offset = (pagina - 1) * porPagina;
@@ -429,6 +431,31 @@ export async function listarPresupuestos(req, res) {
     if (estado) query = query.eq('estado', estado);
     if (usuario_id) query = query.eq('usuario_id', usuario_id);
 
+    const terminoRaw = String(buscar || '').trim();
+    const termino = terminoRaw.replace(/[%(),"'\n\r\t]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (termino) {
+      const numeroBuscado = termino.replace(/^#/, '').trim();
+      const esNumero = /^\d+$/.test(numeroBuscado);
+
+      if (esNumero) {
+        query = query.eq('numero', Number(numeroBuscado));
+      } else if (termino.length < 2) {
+        return res.json({ presupuestos: [], total: 0, pagina, por_pagina: porPagina, total_paginas: 1 });
+      } else {
+        const { data: usuariosCoinciden, error: errUsuarios } = await supabase
+          .from('users')
+          .select('id')
+          .or(`nombre.ilike.%${termino}%,email.ilike.%${termino}%,telefono.ilike.%${termino}%`)
+          .limit(100);
+        if (errUsuarios) throw errUsuarios;
+        const idsCoinciden = [...new Set((usuariosCoinciden || []).map((u) => u.id).filter(Boolean))];
+        if (idsCoinciden.length === 0) {
+          return res.json({ presupuestos: [], total: 0, pagina, por_pagina: porPagina, total_paginas: 1 });
+        }
+        query = query.in('usuario_id', idsCoinciden);
+      }
+    }
+
     query = query.order('fecha_creacion', { ascending: false }).range(offset, offset + porPagina - 1);
 
     const { data, count, error } = await query;
@@ -437,7 +464,7 @@ export async function listarPresupuestos(req, res) {
     const ids = [...new Set((data || []).map((p) => p.usuario_id).filter(Boolean))];
     const usuarios = {};
     if (ids.length) {
-      const { data: filas } = await supabase.from('users').select('id, nombre, email').in('id', ids);
+      const { data: filas } = await supabase.from('users').select('id, nombre, email, telefono').in('id', ids);
       for (const u of filas || []) usuarios[u.id] = u;
     }
 
@@ -567,7 +594,11 @@ export async function generarPedidoDesdePresupuesto(req, res) {
       return res.status(400).json({ error: 'Ningún producto del presupuesto está disponible actualmente' });
     }
 
-    const items = itemsDisponibles.map((i) => ({ producto_id: i.producto_id, cantidad: i.cantidad }));
+    const items = itemsDisponibles.map((i) => (
+      i.es_manual || i.producto_id == null
+        ? { presupuesto_item_id: i.id, cantidad: i.cantidad }
+        : { producto_id: i.producto_id, cantidad: i.cantidad }
+    ));
 
     const orden = await construirOrden(
       detalle.usuario_id,
@@ -597,6 +628,58 @@ export async function generarPedidoDesdePresupuesto(req, res) {
 // al panel /admin existente, sin tocar su lógica de autorización. Empareja
 // por email en vez de un FK: si tu cuenta staff usa el mismo correo que
 // tu cuenta users con es_admin=true, no hace falta ningún paso manual.
+
+export async function actualizarPresupuestoStaff(req, res) {
+  const { id } = req.params;
+  const { items } = req.body;
+
+  if (!items || !Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ error: 'Debes enviar al menos una línea para el presupuesto' });
+  }
+
+  try {
+    const actualizado = await actualizarItemsPresupuestoPorId(id, items);
+    const detalle = await resolverDetallePresupuesto(actualizado.id);
+    res.json(detalle);
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error('Error al actualizar presupuesto (staff):', err);
+    res.status(500).json({ error: 'Error del servidor' });
+  }
+}
+
+export async function duplicarPresupuestoStaff(req, res) {
+  const { id } = req.params;
+
+  try {
+    const anterior = await resolverDetallePresupuesto(id);
+    if (!anterior) {
+      return res.status(404).json({ error: 'Presupuesto no encontrado' });
+    }
+
+    const nuevo = await recotizarPresupuestoPorId(id, null, { creado_por_staff_id: req.staff.id });
+    const detalle = await resolverDetallePresupuesto(nuevo.id);
+    res.status(201).json(detalle);
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error('Error al duplicar presupuesto (staff):', err);
+    res.status(500).json({ error: 'Error del servidor' });
+  }
+}
+
+export async function eliminarPresupuestoStaff(req, res) {
+  const { id } = req.params;
+
+  try {
+    await eliminarPresupuestoPorId(id);
+    res.json({ ok: true });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error('Error al eliminar presupuesto (staff):', err);
+    res.status(500).json({ error: 'Error del servidor' });
+  }
+}
+
 export async function crearBridgeAdmin(req, res) {
   try {
     const { data: user, error: errorUser } = await supabase

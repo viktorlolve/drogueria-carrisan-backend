@@ -14,6 +14,9 @@ import {
   getPresupuestoStaff,
   recotizarPresupuestoStaff,
   generarPedidoDesdePresupuesto,
+  actualizarPresupuestoStaff,
+  duplicarPresupuestoStaff,
+  eliminarPresupuestoStaff,
 } from '../controllers/staff.controller.js';
 import {
   listarClientes,
@@ -51,8 +54,11 @@ router.post('/ordenes', verifyStaffJWT, checkRolStaff(ROLES_VENTAS), crearOrdenP
 router.post('/presupuestos', verifyStaffJWT, checkRolStaff(ROLES_VENTAS), crearPresupuestoParaCliente);
 router.get('/presupuestos', verifyStaffJWT, checkRolStaff(ROLES_VENTAS), listarPresupuestos);
 router.get('/presupuestos/:id', verifyStaffJWT, checkRolStaff(ROLES_VENTAS), getPresupuestoStaff);
+router.put('/presupuestos/:id/items', verifyStaffJWT, checkRolStaff(ROLES_VENTAS), actualizarPresupuestoStaff);
 router.post('/presupuestos/:id/recotizar', verifyStaffJWT, checkRolStaff(ROLES_VENTAS), recotizarPresupuestoStaff);
+router.post('/presupuestos/:id/duplicar', verifyStaffJWT, checkRolStaff(ROLES_VENTAS), duplicarPresupuestoStaff);
 router.post('/presupuestos/:id/generar-pedido', verifyStaffJWT, checkRolStaff(ROLES_VENTAS), generarPedidoDesdePresupuesto);
+router.delete('/presupuestos/:id', verifyStaffJWT, checkRolStaff(ROLES_VENTAS), eliminarPresupuestoStaff);
 router.post('/admin-bridge', verifyStaffJWT, checkRolStaff(ROLES_ADMIN), crearBridgeAdmin);
 
 export default router;

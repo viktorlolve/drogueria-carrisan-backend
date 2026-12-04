@@ -226,31 +226,88 @@ export async function construirOrden(usuario_id, datos, opciones = {}) {
     if (errorSub || !subUsuario) throw errorSub || new ErrorOrden(400, 'Sub-usuario no válido');
   }
 
-  const productoIds = items.map(item => item.producto_id);
-  const { data: productos, error: errorProductos } = await supabase
-    .from('productos')
-    .select('id, precio_usd, disponible, marca_id, laboratorio, molecula, linea, forma')
-    .in('id', productoIds);
+  // Normalizar items: cat?logo ({producto_id,cantidad}) o manual ({presupuesto_item_id,cantidad})
+  const itemsNormalizados = items.map((item) => {
+    const cantidad = Number(item?.cantidad);
+    const productoId = item?.producto_id == null || item?.producto_id === '' ? null : Number(item.producto_id);
+    const presupuestoItemId = item?.presupuesto_item_id == null || item?.presupuesto_item_id === ''
+      ? null
+      : String(item.presupuesto_item_id);
+    return { producto_id: productoId, presupuesto_item_id: presupuestoItemId, cantidad };
+  });
 
-  if (errorProductos) throw errorProductos;
+  for (const item of itemsNormalizados) {
+    const tieneProducto = item.producto_id != null && Number.isFinite(item.producto_id);
+    const tieneManual = !!item.presupuesto_item_id;
+    if (tieneProducto === tieneManual) {
+      throw new ErrorOrden(400, 'Cada ?tem debe tener producto_id o presupuesto_item_id (solo uno).');
+    }
+    if (!Number.isFinite(item.cantidad) || item.cantidad <= 0) {
+      throw new ErrorOrden(400, 'Cantidad inv?lida en uno de los ?tems.');
+    }
+  }
 
-  // Validar que todos los productos existan y estén disponibles
-  for (const item of items) {
+  const productoIds = [...new Set(itemsNormalizados.filter(i => i.producto_id != null).map(i => i.producto_id))];
+  let productos = [];
+  if (productoIds.length > 0) {
+    const { data: productosData, error: errorProductos } = await supabase
+      .from('productos')
+      .select('id, precio_usd, disponible, marca_id, laboratorio, molecula, linea, forma')
+      .in('id', productoIds);
+
+    if (errorProductos) throw errorProductos;
+    productos = productosData || [];
+  }
+
+  // Validar que todos los productos de cat?logo existan y est?n disponibles
+  for (const item of itemsNormalizados.filter(i => i.producto_id != null)) {
     const producto = productos.find(p => p.id === item.producto_id);
     if (!producto || !producto.disponible) {
       throw new ErrorOrden(400, `Producto ${item.producto_id} no disponible`);
     }
     // REGLA: un producto publicado sin precio (NULL/0) no se puede comprar.
-    // "Consultar precio" es la vía correcta hasta que el dueño fije precio.
+    // "Consultar precio" es la v?a correcta hasta que el due?o fije precio.
     if (!producto.precio_usd || Number(producto.precio_usd) <= 0) {
       throw new ErrorOrden(400, `Producto ${item.producto_id} no tiene precio asignado`);
     }
   }
 
-  // Etiquetas del cliente (siempre, no solo crédito): la suma de sus 3 ranuras
-  // ajusta el precio y encima van las promos. La construcción del total DEBE
-  // reflejar lo que el cliente ve en el catálogo, no el precio base. Se
-  // aprovecha el mismo fetch para el bloque de crédito (linea_credito /
+  const manualIds = [...new Set(itemsNormalizados.filter(i => i.presupuesto_item_id).map(i => i.presupuesto_item_id))];
+  let lineasManual = [];
+  if (manualIds.length > 0) {
+    const { data: manuales, error: errorManuales } = await supabase
+      .from('presupuesto_items')
+      .select('id, presupuesto_id, producto_id, nombre_manual, precio_unitario_snapshot, presupuestos!inner(id, usuario_id, estado, fecha_expiracion, orden_generada_id)')
+      .in('id', manualIds);
+
+    if (errorManuales) throw errorManuales;
+    lineasManual = manuales || [];
+  }
+
+  for (const item of itemsNormalizados.filter(i => i.presupuesto_item_id)) {
+    const linea = lineasManual.find(l => String(l.id) === String(item.presupuesto_item_id));
+    if (!linea) {
+      throw new ErrorOrden(400, 'La l?nea manual del presupuesto no existe o no est? disponible.');
+    }
+    if (linea.producto_id != null) {
+      throw new ErrorOrden(400, 'La l?nea indicada no es un ?tem manual.');
+    }
+    if (String(linea.presupuestos?.usuario_id) !== String(usuario_id)) {
+      throw new ErrorOrden(403, 'No puedes usar una l?nea manual de otro cliente.');
+    }
+    if (linea.presupuestos?.fecha_expiracion && new Date(linea.presupuestos.fecha_expiracion) < new Date()) {
+      throw new ErrorOrden(400, 'El presupuesto de la l?nea manual est? vencido.');
+    }
+    const precioManual = Number(linea.precio_unitario_snapshot);
+    if (!Number.isFinite(precioManual) || precioManual <= 0) {
+      throw new ErrorOrden(400, 'La l?nea manual no tiene un precio v?lido.');
+    }
+  }
+
+  // Etiquetas del cliente (siempre, no solo cr?dito): la suma de sus 3 ranuras
+  // ajusta el precio y encima van las promos. La construcci?n del total DEBE
+  // reflejar lo que el cliente ve en el cat?logo, no el precio base. Se
+  // aprovecha el mismo fetch para el bloque de cr?dito (linea_credito /
   // credito_bloqueado).
   const { data: usuario, error: errorUsuario } = await supabase
     .from('users')
@@ -263,7 +320,22 @@ export async function construirOrden(usuario_id, datos, opciones = {}) {
   const descuentosVigentes = await getDescuentosVigentes();
 
   let total_usd = 0;
-  const itemsConPrecio = items.map(item => {
+  const itemsConPrecio = itemsNormalizados.map(item => {
+    if (item.presupuesto_item_id) {
+      const linea = lineasManual.find(l => String(l.id) === String(item.presupuesto_item_id));
+      const precioUnitario = Number(linea.precio_unitario_snapshot);
+      const subtotal = precioUnitario * item.cantidad;
+      total_usd += subtotal;
+      return {
+        producto_id: null,
+        presupuesto_item_id: linea.id,
+        nombre_manual: linea.nombre_manual || '?tem manual',
+        cantidad: item.cantidad,
+        precio_unitario: precioUnitario,
+        es_manual: true,
+      };
+    }
+
     const producto = productos.find(p => p.id === item.producto_id);
     const resuelto = resolverPrecioCliente(producto, porcentajeEtiqueta, descuentosVigentes);
     const precioUnitario = resuelto.precio_usd;
@@ -272,16 +344,11 @@ export async function construirOrden(usuario_id, datos, opciones = {}) {
     return {
       producto_id: item.producto_id,
       cantidad: item.cantidad,
-      precio_unitario: precioUnitario
+      precio_unitario: precioUnitario,
+      es_manual: false,
     };
   });
 
-  // -----------------------------------------------------------------
-  // Cupón de descuento (opcional). Aplica SOLO sobre el subtotal de
-  // productos — el envío se cobra aparte. Se valida aquí SIN consumir;
-  // el consumo atómico ocurre tras insertar la orden, para que un cupón
-  // ya usado no se queme en una creación fallida.
-  // -----------------------------------------------------------------
   let cuponId = null;
   let descuentoCupon = 0;
   if (codigo_cupon) {
@@ -409,8 +476,11 @@ export async function construirOrden(usuario_id, datos, opciones = {}) {
   }
 
   const itemsParaInsertar = itemsConPrecio.map(item => ({
-    ...item,
-    orden_id: orden.id
+    orden_id: orden.id,
+    producto_id: item.producto_id ?? null,
+    nombre_manual: item.nombre_manual ?? null,
+    cantidad: item.cantidad,
+    precio_unitario: item.precio_unitario,
   }));
 
   const { error: errorItems } = await supabase
