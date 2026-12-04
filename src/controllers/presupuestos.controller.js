@@ -279,7 +279,9 @@ export async function resolverDetallePresupuesto(presupuestoId) {
     });
   }
 
-  return { presupuesto, items: itemsEnriquecidos };
+  // Forma plana: { ...presupuesto, items }. Los consumidores (cliente y
+  // staff) leen estado/numero/fecha_expiracion al mismo nivel que items.
+  return { ...presupuesto, items: itemsEnriquecidos };
 }
 
 // ---------------------------------------------------------------
@@ -302,14 +304,17 @@ export async function getPresupuestoDetalle(req, res) {
   const { id } = req.params;
 
   try {
-    const { presupuesto, items } = await resolverDetallePresupuesto(id);
+    const detalle = await resolverDetallePresupuesto(id);
 
-    if (presupuesto.usuario_id !== req.user.id) {
+    if (detalle.usuario_id !== req.user.id) {
       return res.status(403).json({ message: 'No tienes permiso para ver este presupuesto.' });
     }
 
-    return res.json({ ...presupuesto, items });
+    return res.json(detalle);
   } catch (error) {
+    if (error?.code === 'PGRST116') {
+      return res.status(404).json({ message: 'Presupuesto no encontrado' });
+    }
     console.error('Error en getPresupuestoDetalle:', error);
     return res.status(500).json({ message: 'Error obteniendo el presupuesto' });
   }
@@ -327,8 +332,10 @@ export async function createPresupuesto(req, res) {
   }
 
   try {
-    const resultado = await construirPresupuesto(items, req.user.id);
-    return res.status(201).json(resultado);
+    const { presupuesto, items: itemsCreados } = await construirPresupuesto(items, req.user.id);
+    // Forma plana (misma que GET /presupuestos/:id): el frontend lee
+    // data.numero / data.id al mismo nivel.
+    return res.status(201).json({ ...presupuesto, items: itemsCreados });
   } catch (error) {
     console.error('Error en createPresupuesto:', error);
     return res.status(error.status || 500).json({ message: error.message || 'Error creando el presupuesto' });

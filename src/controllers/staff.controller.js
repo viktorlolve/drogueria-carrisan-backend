@@ -506,13 +506,13 @@ export async function crearPresupuestoParaCliente(req, res) {
       return res.status(403).json({ error: 'El cliente está desactivado' });
     }
 
-    const presupuesto = await construirPresupuesto(
+    const { presupuesto, items: itemsCreados } = await construirPresupuesto(
+      items,
       usuario_id,
-      { items },
-      { creado_por_staff_id: req.staff.id }
+      req.staff.id
     );
 
-    res.status(201).json(presupuesto);
+    res.status(201).json({ ...presupuesto, items: itemsCreados });
   } catch (err) {
     if (err.status) return res.status(err.status).json({ error: err.message });
     console.error('Error al crear presupuesto como vendedor:', err);
@@ -528,12 +528,19 @@ export async function getPresupuestoStaff(req, res) {
   try {
     const detalle = await resolverDetallePresupuesto(id);
 
-    if (!detalle) {
+    const { data: usuario } = await supabase
+      .from('users')
+      .select('id, nombre, email, telefono')
+      .eq('id', detalle.usuario_id)
+      .single();
+
+    // Misma forma plana que el endpoint del cliente
+    // ({ ...presupuesto, items }) + los datos del cliente para el modal/PDF.
+    res.json({ ...detalle, usuario: usuario || null });
+  } catch (err) {
+    if (err?.code === 'PGRST116') {
       return res.status(404).json({ error: 'Presupuesto no encontrado' });
     }
-
-    res.json(detalle);
-  } catch (err) {
     console.error('Error al obtener presupuesto (staff):', err);
     res.status(500).json({ error: 'Error del servidor' });
   }
@@ -579,13 +586,12 @@ export async function generarPedidoDesdePresupuesto(req, res) {
   try {
     const detalle = await resolverDetallePresupuesto(id);
 
-    if (!detalle) {
-      return res.status(404).json({ error: 'Presupuesto no encontrado' });
-    }
     if (detalle.estado === 'convertido') {
       return res.status(409).json({ error: 'Este presupuesto ya fue convertido en pedido' });
     }
-    if (detalle.vencido) {
+    const vencido = detalle.estado === 'vencido'
+      || (detalle.fecha_expiracion && new Date(detalle.fecha_expiracion) < new Date());
+    if (vencido) {
       return res.status(409).json({ error: 'El presupuesto está vencido. Recotízalo antes de generar el pedido' });
     }
 
@@ -618,6 +624,9 @@ export async function generarPedidoDesdePresupuesto(req, res) {
     if (err instanceof ErrorOrden) {
       return res.status(err.status).json({ error: err.message, ...(err.extra || {}) });
     }
+    if (err?.code === 'PGRST116') {
+      return res.status(404).json({ error: 'Presupuesto no encontrado' });
+    }
     console.error('Error al generar pedido desde presupuesto:', err);
     res.status(500).json({ error: 'Error del servidor' });
   }
@@ -643,6 +652,7 @@ export async function actualizarPresupuestoStaff(req, res) {
     res.json(detalle);
   } catch (err) {
     if (err.status) return res.status(err.status).json({ error: err.message });
+    if (err?.code === 'PGRST116') return res.status(404).json({ error: 'Presupuesto no encontrado' });
     console.error('Error al actualizar presupuesto (staff):', err);
     res.status(500).json({ error: 'Error del servidor' });
   }
@@ -652,16 +662,14 @@ export async function duplicarPresupuestoStaff(req, res) {
   const { id } = req.params;
 
   try {
-    const anterior = await resolverDetallePresupuesto(id);
-    if (!anterior) {
-      return res.status(404).json({ error: 'Presupuesto no encontrado' });
-    }
+    await resolverDetallePresupuesto(id);
 
     const nuevo = await recotizarPresupuestoPorId(id, null, { creado_por_staff_id: req.staff.id });
     const detalle = await resolverDetallePresupuesto(nuevo.id);
     res.status(201).json(detalle);
   } catch (err) {
     if (err.status) return res.status(err.status).json({ error: err.message });
+    if (err?.code === 'PGRST116') return res.status(404).json({ error: 'Presupuesto no encontrado' });
     console.error('Error al duplicar presupuesto (staff):', err);
     res.status(500).json({ error: 'Error del servidor' });
   }
