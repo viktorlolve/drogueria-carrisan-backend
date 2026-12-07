@@ -226,7 +226,7 @@ export async function construirOrden(usuario_id, datos, opciones = {}) {
     if (errorSub || !subUsuario) throw errorSub || new ErrorOrden(400, 'Sub-usuario no válido');
   }
 
-  // Normalizar items: cat?logo ({producto_id,cantidad}) o manual ({presupuesto_item_id,cantidad})
+  // Normalizar items: catálogo ({producto_id,cantidad}) o manual ({presupuesto_item_id,cantidad})
   const itemsNormalizados = items.map((item) => {
     const cantidad = Number(item?.cantidad);
     const productoId = item?.producto_id == null || item?.producto_id === '' ? null : Number(item.producto_id);
@@ -240,10 +240,10 @@ export async function construirOrden(usuario_id, datos, opciones = {}) {
     const tieneProducto = item.producto_id != null && Number.isFinite(item.producto_id);
     const tieneManual = !!item.presupuesto_item_id;
     if (tieneProducto === tieneManual) {
-      throw new ErrorOrden(400, 'Cada ?tem debe tener producto_id o presupuesto_item_id (solo uno).');
+      throw new ErrorOrden(400, 'Cada ítem debe tener producto_id o presupuesto_item_id (solo uno).');
     }
     if (!Number.isFinite(item.cantidad) || item.cantidad <= 0) {
-      throw new ErrorOrden(400, 'Cantidad inv?lida en uno de los ?tems.');
+      throw new ErrorOrden(400, 'Cantidad inválida en uno de los ítems.');
     }
   }
 
@@ -259,14 +259,14 @@ export async function construirOrden(usuario_id, datos, opciones = {}) {
     productos = productosData || [];
   }
 
-  // Validar que todos los productos de cat?logo existan y est?n disponibles
+  // Validar que todos los productos de catálogo existan y estén disponibles
   for (const item of itemsNormalizados.filter(i => i.producto_id != null)) {
     const producto = productos.find(p => p.id === item.producto_id);
     if (!producto || !producto.disponible) {
       throw new ErrorOrden(400, `Producto ${item.producto_id} no disponible`);
     }
     // REGLA: un producto publicado sin precio (NULL/0) no se puede comprar.
-    // "Consultar precio" es la v?a correcta hasta que el due?o fije precio.
+    // "Consultar precio" es la vía correcta hasta que el dueño fije precio.
     if (!producto.precio_usd || Number(producto.precio_usd) <= 0) {
       throw new ErrorOrden(400, `Producto ${item.producto_id} no tiene precio asignado`);
     }
@@ -287,27 +287,27 @@ export async function construirOrden(usuario_id, datos, opciones = {}) {
   for (const item of itemsNormalizados.filter(i => i.presupuesto_item_id)) {
     const linea = lineasManual.find(l => String(l.id) === String(item.presupuesto_item_id));
     if (!linea) {
-      throw new ErrorOrden(400, 'La l?nea manual del presupuesto no existe o no est? disponible.');
+      throw new ErrorOrden(400, 'La línea manual del presupuesto no existe o no está disponible.');
     }
     if (linea.producto_id != null) {
-      throw new ErrorOrden(400, 'La l?nea indicada no es un ?tem manual.');
+      throw new ErrorOrden(400, 'La línea indicada no es un ítem manual.');
     }
     if (String(linea.presupuestos?.usuario_id) !== String(usuario_id)) {
-      throw new ErrorOrden(403, 'No puedes usar una l?nea manual de otro cliente.');
+      throw new ErrorOrden(403, 'No puedes usar una línea manual de otro cliente.');
     }
     if (linea.presupuestos?.fecha_expiracion && new Date(linea.presupuestos.fecha_expiracion) < new Date()) {
-      throw new ErrorOrden(400, 'El presupuesto de la l?nea manual est? vencido.');
+      throw new ErrorOrden(400, 'El presupuesto de la línea manual está vencido.');
     }
     const precioManual = Number(linea.precio_unitario_snapshot);
     if (!Number.isFinite(precioManual) || precioManual <= 0) {
-      throw new ErrorOrden(400, 'La l?nea manual no tiene un precio v?lido.');
+      throw new ErrorOrden(400, 'La línea manual no tiene un precio válido.');
     }
   }
 
-  // Etiquetas del cliente (siempre, no solo cr?dito): la suma de sus 3 ranuras
-  // ajusta el precio y encima van las promos. La construcci?n del total DEBE
-  // reflejar lo que el cliente ve en el cat?logo, no el precio base. Se
-  // aprovecha el mismo fetch para el bloque de cr?dito (linea_credito /
+  // Etiquetas del cliente (siempre, no solo crédito): la suma de sus 3 ranuras
+  // ajusta el precio y encima van las promos. La construcción del total DEBE
+  // reflejar lo que el cliente ve en el catálogo, no el precio base. Se
+  // aprovecha el mismo fetch para el bloque de crédito (linea_credito /
   // credito_bloqueado).
   const { data: usuario, error: errorUsuario } = await supabase
     .from('users')
@@ -329,7 +329,7 @@ export async function construirOrden(usuario_id, datos, opciones = {}) {
       return {
         producto_id: null,
         presupuesto_item_id: linea.id,
-        nombre_manual: linea.nombre_manual || '?tem manual',
+        nombre_manual: linea.nombre_manual || 'Ítem manual',
         cantidad: item.cantidad,
         precio_unitario: precioUnitario,
         es_manual: true,
